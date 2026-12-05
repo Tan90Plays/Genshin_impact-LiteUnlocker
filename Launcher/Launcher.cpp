@@ -5,8 +5,8 @@
 //
 // 注入原理（经典 CreateRemoteThread + LoadLibraryW）：
 //   1. CreateProcess 以 CREATE_SUSPENDED 挂起态启动游戏
-//   2. 扫描 Launcher.dll 同目录的 Plugins\ 文件夹，找到所有 .dll
-//   3. 对每个 dll：在游戏进程开内存 → 写入 dll 路径 → 远程线程调 LoadLibraryW
+//   2. 扫描 Launcher.dll 同目录的 Plugins\ 子目录，读取 config.ini 的 File 字段
+//   3. 对启用的插件 DLL：在游戏进程开内存 → 写入 dll 路径 → 远程线程调 LoadLibraryW
 //   4. ResumeThread 让游戏正式运行（此时插件已注入，DllMain 自动执行）
 
 #include <windows.h>
@@ -14,6 +14,8 @@
 #include <string>
 #include <vector>
 #include <sstream>
+#include <fstream>
+#include <algorithm>
 
 #include "Launcher.h"
 
@@ -107,8 +109,41 @@ static bool InjectDll(HANDLE hProcess, const std::wstring& dllPath) {
     return exitCode != 0;
 }
 
-// 递归扫描目录，把所有 .dll 都注入进去
-static void RecursiveScanAndInject(HANDLE hProcess, const std::wstring& directory, int& count) {
+// FufuLauncher format: each config.ini declares one DLL with File = name.dll.
+// Only a file in the same directory may be injected; helper DLLs are not plugins.
+static std::wstring PluginFileFromConfig(const std::wstring& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) return {};
+    std::string line;
+    while (std::getline(input, line)) {
+        if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF &&
+            static_cast<unsigned char>(line[1]) == 0xBB &&
+            static_cast<unsigned char>(line[2]) == 0xBF) line.erase(0, 3);
+        const size_t equal = line.find('=');
+        if (equal == std::string::npos) continue;
+        auto trim = [](std::string s) {
+            const size_t first = s.find_first_not_of(" \t\r\n\"'");
+            if (first == std::string::npos) return std::string();
+            const size_t last = s.find_last_not_of(" \t\r\n\"'");
+            return s.substr(first, last - first + 1);
+        };
+        std::string key = trim(line.substr(0, equal));
+        std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return static_cast<char>(tolower(c)); });
+        if (key != "file") continue;
+        std::string value = trim(line.substr(equal + 1));
+        if (value.find_first_of("/\\:") != std::string::npos) return {};
+        if (value.size() <= 4 || _stricmp(value.c_str() + value.size() - 4, ".dll") != 0) return {};
+        const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.c_str(), -1, nullptr, 0);
+        if (!length) return {};
+        std::vector<wchar_t> filename(length);
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.c_str(), -1, filename.data(), length);
+        return filename.data();
+    }
+    return {};
+}
+
+// Recursively scan plugin folders, using each config.ini as the manifest.
+static void RecursiveScanAndInject(HANDLE hProcess, const std::wstring& directory, int& count, bool root = false) {
     std::wstring search = directory + L"\\*";
     WIN32_FIND_DATAW fd;
     HANDLE hFind = FindFirstFileW(search.c_str(), &fd);
@@ -120,16 +155,9 @@ static void RecursiveScanAndInject(HANDLE hProcess, const std::wstring& director
 
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             RecursiveScanAndInject(hProcess, full, count);
-        } else {
-            size_t len = wcslen(fd.cFileName);
-            if (len > 4) {
-                const wchar_t* ext = fd.cFileName + len - 4;
-                if (_wcsicmp(ext, L".dll") == 0) {
-                    if (InjectDll(hProcess, full)) {
-                        count++;
-                    }
-                }
-            }
+        } else if (!root && _wcsicmp(fd.cFileName, L"config.ini") == 0) {
+            const std::wstring filename = PluginFileFromConfig(full);
+            if (!filename.empty() && InjectDll(hProcess, directory + L"\\" + filename)) ++count;
         }
     } while (FindNextFileW(hFind, &fd) != 0);
 
@@ -145,7 +173,7 @@ static void InjectPlugins(HANDLE hProcess) {
     }
 
     int total = 0;
-    RecursiveScanAndInject(hProcess, pluginsDir, total);
+    RecursiveScanAndInject(hProcess, pluginsDir, total, true);
 }
 
 // 导出的核心函数：启动游戏 + 注入
